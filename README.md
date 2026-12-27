@@ -300,6 +300,13 @@ The text must match the recording word for word. Keep that folder private: whoev
 
 Licences: Qwen3-TTS is Apache 2.0, Whisper large-v3-turbo is MIT. Both are downloaded from their official pages and are not included here. The script below is GPL-3.0-or-later. This project is independent from Qwen, Alibaba and OpenAI.
 
+## Disclaimer
+
+> [!IMPORTANT]
+> **Provided as is, without warranty of any kind.** You use it at your own risk. To the extent permitted by law, the author is not liable for any damage or loss of data.
+>
+> **The only official source is [this repository](https://github.com/MrAurevo/describe-a-voice).** The author is not responsible for copies, modified versions or downloads offered anywhere else.
+
 ---
 
 ## The script: voice.py
