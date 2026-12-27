@@ -2,7 +2,7 @@
 
 **Describe a voice in words. Get a voice that belongs to nobody. Make it say anything, offline, for free.**
 
-This repository is one README. It contains the method, every command and the full script.
+Everything is in this one README: the method, every command and the full script.
 Follow it yourself, or give it to an AI assistant (Claude, ChatGPT, Gemini...) and let it guide you.
 
 - Invents a new voice from a text description: no recording needed
@@ -12,6 +12,28 @@ Follow it yourself, or give it to an AI assistant (Claude, ChatGPT, Gemini...) a
 - 10 languages: Chinese, English, French, German, Italian, Japanese, Korean, Portuguese, Russian, Spanish
 
 It uses [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) to speak and [Whisper](https://huggingface.co/openai/whisper-large-v3-turbo) to check.
+
+## Hear an example
+
+<a href="https://mraurevo.com/#ada-alan"><img src="example.webp" width="860" alt="Ada, a pink screen, and Alan, an old blue TV, talk to each other with subtitles. Click to hear them."></a>
+
+Ada and Alan present the apps in my videos. **[Watch the scene with sound](https://mraurevo.com/#ada-alan)** (35 seconds), or just listen: [English](https://mraurevo.com/audio/ada-alan-en.mp3) · [French](https://mraurevo.com/audio/ada-alan-fr.mp3)
+
+- **Alan** was invented from a description, as in step 4: about 30, deep, full of energy. He is nobody.
+- **Ada** started from a public domain (CC0) recording instead, kept as in [Using your own voice](#using-your-own-voice).
+
+Both speak with the same model as this guide, Qwen3-TTS, through my own video tools. This is how the end of their scene is written in the format of step 6:
+
+```text
+ada 0.3 : That's your browser, Alan.
+alan 0.25 : No way. I have three tabs open.
+ada 0.45 : Three hundred.
+alan 0.3 : It's for research.
+ada 0.5 : Forty of them are barbecue recipes.
+alan 0.5 : Delicious research.
+```
+
+The script gives you the voices. The drawings and the moving mouths are not part of it.
 
 ---
 
