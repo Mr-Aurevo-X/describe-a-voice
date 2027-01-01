@@ -73,7 +73,7 @@ If you cannot, give me one command at a time and wait for my result before the n
 | Free disk space | About 20 GB: 3.5 GB of programs, 10.6 GB of models, and room for the installation |
 | System | Tested on Windows 11. The Linux commands are given but not tested |
 | Python | 3.12 or 3.13. Tested with 3.13 |
-| Speed | On that RTX 4060, inventing two voices took 1 min 30, and a 12-second dialogue with two takes took 3 minutes, loading included. Longer texts are more efficient |
+| Speed | On that RTX 4060, loading included: about 40 seconds to invent two voices, and about 40 seconds for a 12-second dialogue with two takes of each line. Without the [fast mode](#fast-mode): 1 min 30 and 3 minutes. Longer texts are more efficient |
 
 No NVIDIA card? The script tries the processor, but that is not tested and will be very slow. Mac and AMD are not covered here.
 
@@ -217,6 +217,16 @@ To repair a line, from the cheapest to the most expensive:
 
 Every take is kept in `takes`, so only the lines you change are computed again.
 
+### Fast mode
+
+On an NVIDIA card, the script records the work of one step once, then replays it on the card instead of preparing it again 12 times per second of sound. The models, the voice and the rules for the random choices stay the same.
+
+- It is on by default. Nothing to install, nothing to set.
+- If it stops with an error, the script says so and goes on with Qwen's original code.
+- If a voice sounds broken, compare with `--slow`, added to `design` or `say`: it uses the original code.
+- The same take number gives a **different recording** in fast and slow mode: same voice, other intonation. Takes you already have are kept and reused.
+- Coming from an earlier version? Replace only `voice.py`. Your voices and takes stay where they are.
+
 ## 7. Improve the voice
 
 Change **one thing at a time**, keep the same test text, and compare by ear. Otherwise you will not know what helped.
@@ -291,6 +301,7 @@ Listen again the next day, on a phone and on headphones, without reading the tex
 | The sound is a bit dry | Leave it. Reverb, compression and speed changes made it worse in our tests. Only the loudness is adjusted |
 | Moods change who is speaking | They are applied to the full kept voice, so they stay light. Asking for more emotion costs likeness |
 | Moods may stop working after an update | They rely on a feature that Qwen does not document for the Base model. This is why the version is fixed at `qwen-tts==0.1.1` |
+| The fast mode may stop working after an update | It follows the inside of that same version. On an error, the script goes back to the original code by itself. If the sound is wrong without any error, use `--slow` |
 
 ## Common messages
 
@@ -299,6 +310,7 @@ Listen again the next day, on a phone and on headphones, without reading the tex
 | `SoX could not be found` | Harmless here |
 | `flash-attn is not installed` | Harmless: only slower |
 | `Setting pad_token_id to eos_token_id` | Harmless |
+| `Fast mode failed (...): using the slow one` | The voice is still made, only slower. If the message says `out of memory`, close other programs first |
 | `CUDA out of memory` | Close games, browsers and other AI programs, then run the same command again |
 | `no NVIDIA GPU visible to PyTorch` | Update the NVIDIA driver, then check that PyTorch was installed with the `cu130` address |
 | `ffmpeg is missing` | Open a new terminal after installing it |
@@ -340,6 +352,8 @@ Licences: Qwen3-TTS is Apache 2.0, Whisper large-v3-turbo is MIT. Both are downl
   python voice.py design casting.json --tries 2            create candidate voices to listen to
   python voice.py keep auditions/A_1.wav --as hero         keep the one you like
   python voice.py say script.txt out.mp3 --takes 2         make it speak
+
+Add --slow to design or say to use Qwen's original code instead of the fast mode.
 """
 import argparse, gc, hashlib, json, os, pathlib, re, shutil, subprocess, sys, unicodedata
 
@@ -383,6 +397,110 @@ def load_tts(name):
                                          dtype=torch.bfloat16 if gpu else torch.float32, attn_implementation="sdpa")
 
 
+class Fast:
+    """Same models, same random choices, much less waiting (NVIDIA only).
+
+    The original code runs the whole Transformers machinery again for every 80 ms of sound. Here, the work of one step is
+    recorded once as a CUDA graph, then replayed. There are two graphs: the main model, and the small one that adds the fine detail."""
+    def __init__(self, m):
+        self.talker = m.model.talker; self.main = self.talker.model; self.small = self.talker.code_predictor; self.room = 0
+        self.slow_main, self.slow_small, run = self.main.forward, self.small.generate, self.talker.generate
+        self.main_graph = self.small_graph = None
+        def generate(*a, **kw): self.longest = kw.get("max_new_tokens") or 2048; return run(*a, **kw)
+        self.talker.generate, self.main.forward, self.small.generate = generate, self.main_step, self.small_step
+
+    def remove(self):
+        """Back to the original code. Call it before freeing the model: a graph keeps the addresses of the weights."""
+        self.main_graph = self.small_graph = self.keys = self.values = self.keep = self.main_in = self.main_out = self.small_in = self.small_out = None
+        for o, n in (self.talker, "generate"), (self.main, "forward"), (self.small, "generate"): o.__dict__.pop(n, None)
+
+    @staticmethod
+    def record(step):
+        import torch
+        dice = torch.cuda.get_rng_state()          # recording must not change the voice that a seed gives
+        for _ in range(2): step()
+        torch.cuda.synchronize(); g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g): out = step()
+        torch.cuda.set_rng_state(dice); return g, out
+
+    @staticmethod
+    def layer(l, h, cos, sin, memory, **mask):
+        import torch, torch.nn.functional as F
+        a, (b, n, _), y = l.self_attn, h.shape, l.input_layernorm(h)
+        q, k, v = (f(y).view(b, n, -1, a.head_dim) for f in (a.q_proj, a.k_proj, a.v_proj))
+        turn = lambda x: x * cos + torch.cat((-x.chunk(2, -1)[1], x.chunk(2, -1)[0]), -1) * sin
+        q, k, v = turn(a.q_norm(q).transpose(1, 2)), turn(a.k_norm(k).transpose(1, 2)), v.transpose(1, 2)
+        k, v = (x.repeat_interleave(a.num_key_value_groups, 1) for x in memory(k, v))
+        h = h + a.o_proj(F.scaled_dot_product_attention(q, k, v, **mask).transpose(1, 2).reshape(b, n, -1))
+        return h + l.mlp(l.post_attention_layernorm(h))
+
+    def main_step(self, inputs_embeds=None, past_key_values=None, attention_mask=None, **kw):
+        import torch
+        from transformers.modeling_outputs import BaseModelOutputWithPast
+        m, x, n = self.main, inputs_embeds, inputs_embeds.shape[1]
+        if n > 1:                                  # the text and the reference: original code, then its memory is copied
+            if len(x) > 1 or attention_mask is not None and not attention_mask.all(): raise ValueError("one line at a time")
+            if self.main_graph is None or n + self.longest + 2 > self.room:
+                self.main_graph = self.keys = self.values = None; self.room = -(-(n + self.longest + 2) // 128) * 128
+                shape = 1, m.config.num_key_value_heads, self.room, m.config.head_dim
+                self.keys, self.values = ([torch.zeros(shape, dtype=x.dtype, device=x.device) for _ in m.layers] for _ in "kv")
+                ranks = torch.arange(self.room, device=x.device); cos, sin = (r.reshape(-1, self.room, r.shape[-1])[0] for r in m.rotary_emb(x, ranks[None, None].expand(3, 1, -1)))
+                self.keep = ranks, cos, sin        # the graph reads them at every step: if Python freed them, it would read garbage
+                self.main_in, self.at = x[:, :1].clone(), torch.zeros(1, dtype=torch.long, device=x.device)
+                def step():
+                    h = self.main_in
+                    for l, ks, vs in zip(m.layers, self.keys, self.values):
+                        h = self.layer(l, h, cos[self.at], sin[self.at], lambda k, v: (ks.index_copy_(2, self.at, k), vs.index_copy_(2, self.at, v)), attn_mask=(ranks <= self.at)[None, None, None])
+                    return m.norm(h)
+                self.main_graph, self.main_out = self.record(step)
+            r = self.slow_main(inputs_embeds=x, past_key_values=past_key_values, attention_mask=attention_mask, **kw); self.n = n
+            for ks, vs, c in zip(self.keys, self.values, r.past_key_values.layers): ks[:, :, :n] = c.keys; vs[:, :, :n] = c.values
+            return r
+        if self.n >= self.room: raise ValueError("line too long")
+        self.main_in.copy_(x); self.at.fill_(self.n); self.n += 1; self.main_graph.replay(); h = self.main_out.clone()
+        return BaseModelOutputWithPast(last_hidden_state=h, past_key_values=past_key_values, hidden_states=(h,) if kw.get("output_hidden_states") else None)
+
+    def small_step(self, inputs_embeds, do_sample=True, top_k=50, top_p=1.0, temperature=.9, **kw):
+        import torch
+        from types import SimpleNamespace
+        p, x = self.small, inputs_embeds; m, count = p.model, p.config.num_code_groups - 1
+        if not do_sample or (top_p or 1) < 1 or not top_k:
+            return self.slow_small(inputs_embeds=x, do_sample=do_sample, top_k=top_k, top_p=top_p, temperature=temperature, **kw)
+        def step():
+            cos, sin = m.rotary_emb(x, torch.arange(count + 1, device=x.device)[None]); memory = [None] * len(m.layers); codes = []; start = 0
+            h = p.small_to_mtp_projection(self.small_in)
+            for c in range(count):
+                n = h.shape[1]
+                for i, l in enumerate(m.layers):
+                    def grow(k, v):
+                        memory[i] = (k, v) if memory[i] is None else tuple(torch.cat(z, 2) for z in zip(memory[i], (k, v))); return memory[i]
+                    h = self.layer(l, h, cos[:, start:start + n], sin[:, start:start + n], grow, is_causal=n > 1)
+                start += n
+                best, rank = (p.lm_head[c](m.norm(h)[:, -1]).float() / temperature).topk(top_k, -1)
+                codes.append(rank.gather(-1, (best - torch.empty_like(best).exponential_().log()).argmax(-1, keepdim=True)))   # Gumbel trick: an exact random draw
+                if c < count - 1: h = p.small_to_mtp_projection(m.codec_embedding[c](codes[-1]))
+            return torch.cat(codes, -1)
+        if self.small_graph is None or self.small_set != (x.shape, temperature, top_k):
+            self.small_set, self.small_in = (x.shape, temperature, top_k), x.clone(); self.small_graph, self.small_out = self.record(step)
+        self.small_in.copy_(x); self.small_graph.replay(); return SimpleNamespace(sequences=self.small_out.clone())
+
+
+def speak(m, seed, run, a):
+    """One take. If the fast mode fails on this computer, say so and go on with the original code."""
+    import torch
+    if not a.slow and m.device.type == "cuda":
+        try:
+            if not hasattr(m, "fast"): m.fast = Fast(m)
+            torch.manual_seed(seed); return run()
+        except Exception as e: print(f"Fast mode failed ({type(e).__name__}: {str(e)[:150]}): using the slow one.", flush=True)
+        stop_fast(m); a.slow = True; free()
+    torch.manual_seed(seed); return run()
+
+
+def stop_fast(m):
+    if hasattr(m, "fast"): m.fast.remove(); del m.fast
+
+
 def free():
     import torch
     gc.collect()
@@ -409,15 +527,15 @@ def check(_):
 
 # ---------------------------------------------------------------- design
 def design(a):
-    import soundfile as sf, torch
+    import soundfile as sf
     c = read_json(a.casting); lang = language(c["language"]); AUDITIONS.mkdir(exist_ok=True)
     for n in c["voices"]:
         if not re.fullmatch(r"[A-Za-z0-9-]+", n): sys.exit(f"Voice name {n!r}: letters, digits and - only")
     m = load_tts(DESIGN)
     for k in range(1, a.tries + 1):
         for n, d in c["voices"].items():
-            seed = a.seed + k; torch.manual_seed(seed)
-            w, sr = m.generate_voice_design(text=c["text"], language=lang, instruct=d, max_new_tokens=token_limit(c["text"], lang))
+            seed = a.seed + k
+            w, sr = speak(m, seed, lambda: m.generate_voice_design(text=c["text"], language=lang, instruct=d, max_new_tokens=token_limit(c["text"], lang)), a)
             f = AUDITIONS / f"{n}_{k}.wav"; sf.write(f, w[0], sr)
             write_json(f.with_suffix(".json"), dict(language=lang, text=c["text"], description=d, seed=seed))
             print(f"{f.relative_to(HERE)}  {len(w[0]) / sr:.1f} s", flush=True)
@@ -510,8 +628,8 @@ def take_file(l, k):
     return TAKES / f"{l['voice']}_{l['mood']}_{h}_{k}.wav"
 
 
-def generate(lines, takes):
-    import soundfile as sf, torch
+def generate(lines, takes, a):
+    import soundfile as sf
     todo = [(l, k) for l in lines for k in range(1, takes + 1) if not take_file(l, k).exists()]
     if not todo: return
     m = load_tts(BASE); prompts = {}; original = m.model.generate
@@ -525,12 +643,11 @@ def generate(lines, takes):
             ids = m._tokenize_texts([m._build_instruct_text(mood)])
             m.model.generate = lambda **kw: original(**kw, instruct_ids=ids)
         try:
-            torch.manual_seed(1000 + k)
-            w, sr = m.generate_voice_clone(text=l["text"], language=l["lang"], voice_clone_prompt=prompts[key], max_new_tokens=token_limit(l["text"], l["lang"]))
+            w, sr = speak(m, 1000 + k, lambda: m.generate_voice_clone(text=l["text"], language=l["lang"], voice_clone_prompt=prompts[key], max_new_tokens=token_limit(l["text"], l["lang"])), a)
         finally: m.model.generate = original
         f = take_file(l, k); tmp = f.with_suffix(".tmp.wav"); sf.write(tmp, w[0], sr); os.replace(tmp, f)
         print(f"take {i}/{len(todo)}  {len(w[0]) / sr:.1f} s", flush=True)
-    m.model.generate = original; del m, original, prompts; free()
+    m.model.generate = original; stop_fast(m); del m, original, prompts; free()
 
 
 def listen(lines, takes):
@@ -566,7 +683,7 @@ def say(a):
     lines = parse(a.script, a.language); TAKES.mkdir(exist_ok=True)
     for l in lines:
         if l["force"] and not 1 <= l["force"] <= a.takes: sys.exit(f"Line {l['n']}: take #{l['force']} does not exist, use --takes {l['force']}")
-    generate(lines, a.takes); heard = listen(lines, a.takes); doubts = 0; sound = {}
+    generate(lines, a.takes, a); heard = listen(lines, a.takes); doubts = 0; sound = {}
     for l in lines:
         def grade(k):
             f = take_file(l, k); d = sf.info(f).duration
@@ -595,8 +712,8 @@ def say(a):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); s = p.add_subparsers(dest="cmd", required=True)
     s.add_parser("check").set_defaults(run=check)
-    q = s.add_parser("design"); q.add_argument("casting"); q.add_argument("--tries", type=int, default=2); q.add_argument("--seed", type=int, default=2000); q.set_defaults(run=design)
+    q = s.add_parser("design"); q.add_argument("casting"); q.add_argument("--tries", type=int, default=2); q.add_argument("--seed", type=int, default=2000); q.add_argument("--slow", action="store_true"); q.set_defaults(run=design)
     q = s.add_parser("keep"); q.add_argument("wav"); q.add_argument("--as", dest="name", required=True); q.add_argument("--text"); q.add_argument("--language"); q.set_defaults(run=keep)
-    q = s.add_parser("say"); q.add_argument("script"); q.add_argument("out"); q.add_argument("--takes", type=int, default=2); q.add_argument("--language"); q.set_defaults(run=say)
+    q = s.add_parser("say"); q.add_argument("script"); q.add_argument("out"); q.add_argument("--takes", type=int, default=2); q.add_argument("--language"); q.add_argument("--slow", action="store_true"); q.set_defaults(run=say)
     a = p.parse_args(); a.run(a)
 ```
